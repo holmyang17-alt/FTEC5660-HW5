@@ -44,61 +44,333 @@ from typing import Any
 MODEL_NAME = "deepseek-v4-flash"
 MAX_ROUNDS = 5      # improve() may rewrite the instructions at most this often
 MAX_CALLS = 1500    # model calls improve() may make (about US$0.40)
-WORKERS = 16        # questions answered at the same time
+WORKERS = 8         # questions answered at the same time (safer for rate limits)
 
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
     "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "about a company's annual report using the table and the notes.\n"
+    "- Find the exact row (or rows) named in the question and the columns for "
+    "the years mentioned. Watch the column order: years may be listed newest "
+    "first or oldest first.\n"
+    "- Numbers in parentheses, e.g. (1,244), are negative. A dash means zero.\n"
+    "- Give amounts in the units of the table as shown; give percentages as a "
+    "number (12.5 means 12.5%).\n"
+    "- Questions ask for six kinds of quantities: change, growth, share, by "
+    "how much, average, and ratio. Follow the desk's conventions for each "
+    "kind exactly as specified below.\n"
+    "- Show the calculation as a formula and compute it exactly. Never round "
+    "intermediate or final values; report at least 4 decimals."
 )
 
 # The reply format is added after the instructions on every call.
 ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
-Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+Reply with JSON only:
+{"formula": "<one arithmetic expression>", "answer": <a number>}
+"formula" must be ONE arithmetic expression using only the numbers from the
+table/text and the operators + - * / ** ( ), round() or abs(). No words, $,
+commas or % signs inside the formula. "answer" must be the value of that
+formula, in the units of the table (no $ or commas) and percentages as a
+number (12.5 means 12.5%). Do not round to fewer than 4 decimals.
+Example: {"formula": "(7555-6456)", "answer": 1099.0}
+Example: {"formula": "(27288-30938)/30938*100", "answer": -11.7978}"""
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    The analyst writes an explicit arithmetic formula and we evaluate it with
+    calc(), so long calculations do not depend on the model's mental arithmetic.
+    A failed or empty reply (e.g. a transient rate-limit error) is retried, up
+    to three calls per question (the limit is five).
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    system = instructions + "\n" + ANSWER_FORMAT
+    user = item["report"] + "\n\nQUESTION: " + item["question"]
+    for attempt in range(3):
+        reply = ask(llm, system, user)
+        data = parse_json(reply)
+        formula = data.get("formula")
+        if formula is not None:
+            value = calc(str(formula))
+            if value is not None:
+                return value
+        value = to_float(data.get("answer"))
+        if value is not None:
+            return value
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    return None
+
+
+def question_kind(question: str) -> str:
+    """Classify a question into one of the six kinds used by every desk.
+
+    Classify by the wording at the start of the question, never by words that
+    happen to appear in a row label (e.g. a "change in Weighted average ..."
+    question is a change question, not an average question).
+    """
+    q = question.strip().lower()
+    if q.startswith("by how much"):
+        return "by how much"
+    if q.startswith("how did") or "as a share of" in q:
+        return "share"
+    if q.startswith("what was the average"):
+        return "average"
+    if q.startswith("what was the ratio") or "ratio of" in q:
+        return "ratio"
+    if q.startswith("what was the growth"):
+        return "growth"
+    if q.startswith("what was the change"):
+        return "change"
+    if "growth" in q:
+        return "growth"
+    if "change" in q:
+        return "change"
+    return "other"
+
+
+def extract_instructions(text: str) -> str:
+    """Pull the new instructions out of the optimizer's reply."""
+    match = re.search(r"<INSTRUCTIONS>\s*(.*?)\s*</INSTRUCTIONS>", text or "",
+                      re.S | re.I)
+    if match:
+        return match.group(1).strip()
+    cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", (text or "").strip())
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    return cleaned
+
+
+def has_bad_rounding(text: str) -> bool:
+    """True if the instructions tell the analyst to round answers."""
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if any(neg in low for neg in ("do not round", "don't round", "never round",
+                                      "no rounding", "not round", "without rounding")):
+            continue
+        if re.search(r"\bround(?:ed|ing)?\b[^.\n]{0,50}\b(decimal|cent|integer|"
+                     r"whole number|nearest|places?)\b", low):
+            return True
+        if re.search(r"\bround\s+(all\s+|the\s+)?(answers?|results?|numbers?|"
+                     r"values?|percentages?|amounts?)\b", low):
+            return True
+    return False
+
+
+OPTIMIZER_SYSTEM = (
+    "You are a senior trainer at an equity-research desk. You improve the "
+    "written instructions of an AI analyst so that it reproduces the desk's "
+    "house style. The house style is never written down: you infer it from "
+    "the desk's corrected answers. You are rigorous about arithmetic: you "
+    "verify every formula you propose against the actual numbers in the table "
+    "before writing it into the instructions."
+)
+
+
+def build_optimizer_prompt(best: str, rows: list[dict], learn_acc: float,
+                           round_no: int, rejected: list[float]) -> str:
+    """Build the optimizer prompt from the analyst's mistakes on learn.json."""
+    by_kind: dict[str, list[dict]] = {}
+    for row in rows:
+        by_kind.setdefault(question_kind(row["question"]), []).append(row)
+
+    compact_lines = []
+    detail_blocks = []
+    correct_lines = []
+    for kind in ("change", "growth", "share", "by how much", "average", "ratio",
+                 "other"):
+        group = by_kind.get(kind, [])
+        if not group:
+            continue
+        wrong = [r for r in group if not r["correct"]]
+        right = [r for r in group if r["correct"]]
+        compact_lines.append(f"[{kind}] {len(wrong)} wrong out of {len(group)}")
+        for r in wrong:
+            compact_lines.append(
+                f"  - {r['id']} | {r['question']} | analyst={r['model_answer']} "
+                f"| desk={r['correct_answer']}")
+        # Show up to 3 full mistakes per kind, rotating across rounds so that
+        # persistent mistakes are re-shown and later mistakes get coverage.
+        if wrong:
+            start = ((round_no - 1) * 2) % len(wrong) if len(wrong) > 3 else 0
+            chosen = [wrong[(start + i) % len(wrong)]
+                      for i in range(min(3, len(wrong)))]
+            detail_blocks.append(f"### KIND: {kind}")
+            for r in chosen:
+                detail_blocks.append(mistake_text(r))
+        # Compact correct anchors so the optimizer preserves working rules.
+        for r in right[:2]:
+            correct_lines.append(
+                f"[{kind}] {r['id']} | {r['question']} | desk={r['correct_answer']}")
+
+    wrong_count = sum(1 for r in rows if not r["correct"])
+    rejected_block = ""
+    if rejected:
+        rejected_block = (
+            "\nPrevious rewrite(s) were tested on held-out questions and did "
+            "not improve the score (scores: "
+            + ", ".join(f"{s:.1f}%" for s in rejected)
+            + "). Re-derive each formula carefully from the numbers rather "
+            "than repeating a similar rewrite.\n")
+
+    prompt = (
+        f"Here are the analyst's current instructions:\n"
+        f"<current_instructions>\n{best}\n</current_instructions>\n\n"
+        f"On last quarter's answered questions (the learn set) the analyst "
+        f"scored {learn_acc:.1f}% ({wrong_count} wrong out of {len(rows)}).\n\n"
+        f"### Every wrong answer (compact)\n" + "\n".join(compact_lines) + "\n\n"
+        f"### Full details of representative mistakes (report + question + "
+        f"analyst answer + desk answer)\n" + "\n\n".join(detail_blocks) + "\n\n"
+        f"### Examples the analyst already answers correctly (preserve the "
+        f"rules that produce these)\n" + ("\n".join(correct_lines) or "(none)") + "\n\n"
+        "### Your task\n"
+        "Infer the desk's house style from the mistakes and rewrite the "
+        "instructions so the analyst gets these and future questions right.\n\n"
+        "The wording of questions is fixed, and there are six kinds:\n"
+        "- change: 'What was the change in X from Y1 to Y2?' It can be an "
+        "absolute amount (Y2-Y1) or a percentage change ((Y2-Y1)/Y1*100). "
+        "Decide from the mistakes which one this desk uses, and check the "
+        "sign convention (is a decrease negative or a positive magnitude?).\n"
+        "- growth: 'What was the growth in X from Y1 to Y2?' It can be the "
+        "total growth ((Y2-Y1)/Y1*100), an average per year (the total growth "
+        "divided by the number of years, or the average of the one-year growth "
+        "rates), or the compound annual growth rate "
+        "((Y2/Y1)**(1/(Y2-Y1))-1)*100. Decide from the mistakes.\n"
+        "- share: 'How did X as a share of Y change from Y1 to Y2?' It can be "
+        "the change in percentage points (share2-share1, where share=X/Y*100), "
+        "the percentage change of the share, or the ratio of the two shares. "
+        "Decide from the mistakes.\n"
+        "- by how much: 'By how much did X increase/decrease from Y1 to Y2?' "
+        "It can be the absolute difference or a percentage change; check "
+        "whether a decrease is reported as a positive magnitude or negative.\n"
+        "- average: 'What was the average X over Y1 and Y2?' Usually the "
+        "simple mean of the two years' values; check whether another reading "
+        "(e.g. weighted or geometric mean) matches better.\n"
+        "- ratio: 'What was the ratio of X to Y in Y?' It can be X/Y as a "
+        "plain quotient or as a percentage (X/Y*100); check the order X/Y "
+        "versus Y/X.\n\n"
+        "Rules for your rewrite:\n"
+        "1. For EACH of the six kinds, state ONE explicit, general formula in "
+        "words and symbols that reproduces the desk's answers. Verify it "
+        "arithmetically on at least one mistake of that kind using the actual "
+        "numbers in the table. If a kind has no mistakes, keep the current "
+        "rule unchanged.\n"
+        "2. Write rules for kinds of questions, never for a specific company, "
+        "table, year or question.\n"
+        "3. Include general table-reading rules: column order can be newest-"
+        "first or oldest-first; numbers in parentheses are negative; dashes "
+        "mean zero; use the row exactly named; keep the table's units; use the "
+        "notes when the row is described there.\n"
+        "4. NEVER include any rounding rule (e.g. 'round to one decimal', "
+        "'round to the nearest cent'). Say explicitly: do not round; report "
+        "at least 4 decimals.\n"
+        "5. Keep every rule that already works; only change what the mistakes "
+        "show is wrong. Do not drop good rules.\n"
+        "6. Be concise but complete: the new instructions must be self-"
+        "contained (the analyst sees only these instructions, the report and "
+        "the question).\n"
+        "7. Do not mention the learn/check sets or these examples in the "
+        "instructions.\n"
+        + rejected_block +
+        "\nReturn ONLY the new instructions, wrapped exactly as:\n"
+        "<INSTRUCTIONS>\n...\n</INSTRUCTIONS>"
+    )
+    if round_no > 1:
+        prompt += ("\nThis is round %d: if earlier rewrites stalled, look "
+                   "again at the mistakes of the kinds that are still wrong "
+                   "and make those formulas more explicit." % round_no)
+    return prompt
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
+    """Self-improving loop: score -> reflect on mistakes -> rewrite -> test.
 
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
-
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
-
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
-
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
+    Hill-climbing with a margin: a rewrite is kept only if it beats the
+    current best on check.json by at least MARGIN points. Two optimizer
+    candidates are tried in each of the first two rounds, one afterwards.
     """
-    ### YOUR CODE HERE
+    MARGIN = 2.0          # a rewrite must gain at least 2 questions on check
+    SAFE_CALLS = MAX_CALLS - 120  # headroom for retries below the hard limit
+
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)          # 100 calls
+    rejected: list[float] = []
+
+    for round_no in range(1, max_rounds + 1):
+        # Budget needed for this round: learn scoring + optimizer + check.
+        if llm.calls() + len(learn) + 1 + len(check) > SAFE_CALLS:
+            break
+        learn_acc, rows = score(llm, best, learn)    # len(learn) calls
+        wrong = [r for r in rows if not r["correct"]]
+        if not wrong:
+            history.append({"round": round_no, "learn_score": round(learn_acc, 1),
+                            "check_score": round(best_check, 1),
+                            "best_check": round(best_check, 1), "kept": False,
+                            "instructions": best,
+                            "note": "no mistakes left on learn"})
+            break
+
+        prompt = build_optimizer_prompt(best, rows, learn_acc, round_no, rejected)
+
+        # How many candidates can we afford this round?
+        per_candidate = len(check) + 1
+        remaining = SAFE_CALLS - llm.calls()
+        n_candidates = 1
+        if round_no <= 2 and remaining >= 2 * per_candidate:
+            n_candidates = 2
+
+        candidates: list[str] = []
+        for c in range(n_candidates):
+            ask_prompt = prompt
+            if c == 1:
+                ask_prompt += ("\nThis is an independent second attempt: use a "
+                               "fresh derivation and double-check every formula "
+                               "against the table numbers.")
+            raw = ask(llm_creative, OPTIMIZER_SYSTEM, ask_prompt)
+            new = extract_instructions(raw)
+            if not new or len(new) < 40:
+                continue
+            if new.strip() == best.strip() or new in candidates:
+                continue
+            if has_bad_rounding(new):
+                print(f"  round {round_no}: rejected a candidate with a rounding rule")
+                continue
+            candidates.append(new)
+
+        best_new, best_new_score = None, -1.0
+        for new in candidates:
+            if llm.calls() + len(check) > SAFE_CALLS:
+                break
+            new_check, _ = score(llm, new, check)
+            if new_check > best_new_score:
+                best_new, best_new_score = new, new_check
+
+        kept = False
+        if best_new is not None:
+            if best_new_score >= best_check + MARGIN:
+                best, best_check = best_new, best_new_score
+                kept = True
+                rejected = []
+            else:
+                rejected.append(best_new_score)
+
+        history.append({
+            "round": round_no,
+            "learn_score": round(learn_acc, 1),
+            "check_score": round(best_new_score, 1) if best_new is not None else None,
+            "best_check": round(best_check, 1),
+            "kept": kept,
+            "instructions": best_new if best_new is not None else "",
+        })
+
+        # Stop early only after at least three rounds have been recorded, so
+        # the history shows the loop testing and rejecting later rewrites.
+        if best_check >= 98.0 and round_no >= 3:
+            break
+
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
