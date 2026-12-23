@@ -214,90 +214,11 @@ row described only in the notes, an oldest-first column order, or a
 parenthesised negative) or the "by how much ... decrease" sign; the final
 instructions guard against both explicitly.
 
-### Task 3 — Reflection: Guidelines for Human–AI Collaboration
+### Task 3 — Reflection
 
-**1. What an ideal partnership looks like.**
-An ideal partnership is not a customer at a counter; it is a working
-relationship with a shared scoreboard. In this homework the analyst (AI), the
-optimizer (AI) and the check set (a human-designed test) each do something
-different. The human does not write the house style into the analyst; the
-human designs the process by which the style is discovered, tested and kept.
-That division is the core of good collaboration: humans define purpose,
-constraints and what "better" means; AI brings scale, consistency and
-tireless pattern-finding; both are accountable to evidence. Four principles
-guide the partnership: *purpose before prompts* (state the goal, audience,
-constraints and what would count as failure before asking for output);
-*reasons, not just answers* (ask for the formula, the evidence and the
-assumptions, because an answer you cannot inspect is an answer you cannot
-trust); *empirical humility* (treat every belief as a hypothesis and test it,
-as keep-if-better does, with a margin before changing your mind); and *human
-accountability for consequences* (AI may propose and draft, but a person must
-own decisions that affect other people, money, law or reputation).
+The reflection is submitted as a separate PDF: **[REFLECTION.pdf](REFLECTION.pdf)** — *Guidelines for Human–AI Collaboration*.
 
-**2. Balancing reliance on AI with our own intelligence.**
-The risk is not that AI is too smart; it is that we become too comfortable
-outsourcing the faculties we want to grow: attention, judgment, creativity and
-the habit of struggling with a hard problem. Three practices protect them.
-First, *predict before comparing*: before asking an AI, write your own
-one-line answer or plan, then compare; the gap is your learning edge. This is
-what the loop does with mistakes: an error is signal, not shame. Second, *ask
-for the derivation and check it against the primary source*: in this homework
-the analyst writes a formula and `calc()` evaluates it, and the optimizer must
-verify its formula on the table numbers. The same habit protects us: "show me
-the arithmetic, cite the row." Third, *use AI to widen the search, not to
-settle the judgment*: generate options, counterarguments and drafts, then
-choose deliberately, and keep a personal `learn.json` — a log of corrections —
-so that reliance produces competence rather than dependence. Finally, protect
-some unaided practice: deliberately do some thinking, writing and calculation
-without AI. Tools should be training wheels that make us stronger riders, not
-a replacement for riding.
-
-**3. Ensuring AI expands rather than diminishes human potential, agency and freedom.**
-AI should remove drudgery — formatting, search, boilerplate — and leave humans
-the work of framing, interpreting and deciding. Systems should be
-*contestable*: show sources, formulas and confidence; make outputs easy to
-override and audit. The gatekeeping in this homework — a new instruction set
-is kept only if it improves a held-out check set — is a small model of
-contestability: the power to change is bounded by evidence. We should also
-guard against automation bias and opaque defaults. A system that only says
-"the answer is 66.98" teaches nothing and invites blind trust; one that shows
-`(68,642 - 41,107) / 41,107 * 100` builds understanding. Design for attention
-and autonomy rather than capture: metrics should serve the user's goals, not
-maximise engagement or dependence, and people should be able to inspect,
-export, leave and say no. And because tools that expand a few while deskilling
-the many widen inequality, fair access, portable skills and public
-understanding matter as much as model quality.
-
-**4. How building AI agents helps transform yourself into a better person.**
-Building this agent trained specific virtues. It taught *systems thinking* —
-seeing the loop rather than just the answer: feedback, delays, measurement,
-incentives. It demanded *precision in language*: a vague objective produces a
-vague agent, and writing instructions that another mind can follow is an
-exercise in clarity and empathy. It built *comfort with error*: the loop is
-built around mistakes, and mistakes become the curriculum. It taught
-*empirical honesty*: Goodhart's law is real, since optimising to the check set
-can overfit; a margin, a held-out test and transparency keep us honest. It
-practised *humility and patience*: the optimizer sometimes makes things worse,
-and the gatekeeper rejects it; good collaborators are willing to be rejected
-by evidence and to try again. Most of all, specifying what you want forces you
-to ask why you want it — which is the beginning of self-knowledge.
-
-**5. My ten guidelines.**
-
-1. Write the purpose and the constraints before the prompt.
-2. Ask for the reasoning, the formula and the evidence.
-3. Check important claims against primary sources.
-4. Keep humans accountable for consequential decisions.
-5. Make AI's work inspectable, reversible and overridable.
-6. Keep a mistake log; treat corrections as data.
-7. Require a margin before changing your mind.
-8. Use AI to widen options; choose with your own judgment.
-9. Protect time for unaided thinking and craft.
-10. Measure success by your growth in capability and clarity, not by how much you delegated.
-
-The best partnership is one where, after working with AI, you are not merely
-faster but more capable, more clear-eyed and more yourself. AI proposes; the
-human disposes; together they test, keep what works and discard what does not.
+It covers (1) what an ideal human–AI partnership looks like, (2) balancing reliance on AI with our own intelligence, (3) ensuring AI expands rather than diminishes human potential, agency and freedom, (4) how building AI agents helps transform yourself into a better person, and (5) ten practical guidelines.
 
 ### Files
 
@@ -305,3 +226,4 @@ human disposes; together they test, keep what works and discard what does not.
 - `best_instructions.txt`, `history.csv`, `results.csv` — outputs of the final
   run on `public_desk`.
 - `docs/loop.png`, `docs/check_score.png` — the two figures above.
+- `REFLECTION.pdf` — Task 3 reflection (standalone PDF).
